@@ -34,6 +34,91 @@ Each `fetch(revision, block_digest)` call bills one 4096-byte block. Blocks alre
 
 `current()` returns `(revision, lock_digest, digest, payload)` or `None` and works from an independent process. `stored_payload_bytes()` counts only persisted payload bytes (digests, metadata and SQLite internals are excluded); after activation at most the complete new body's unique blocks remain. `discard()` drops the unfinished target and any blocks it alone referenced, is repeatable, and never removes the installed version.
 
+## Local build queue across dispatcher restarts
+
+`BuildQueue(path, capacity)` is a persistent, on-host build queue. `capacity`
+(1–8 slot units) is fixed when the directory is first created; reopening the
+same directory with another capacity raises `ValueError`. Each queue owns its
+directory, so separate queues never share quota.
+
+`submit(job_id, builder, source, *, slots)` queues a trusted Python build.
+`job_id` is 1–32 ASCII letters, digits or hyphens and is case-sensitive;
+`builder` and `source` are byte strings of at most 1 MiB each; `slots` is an
+integer from 1 to `capacity` (booleans are rejected). The first successful
+submission fixes a job's parameters: an identical repeat is a harmless no-op,
+while changing any parameter (even after the job ended) raises `ValueError`.
+A queue retains at most 64 jobs, finished ones included.
+
+`dispatch()` performs one non-blocking round and returns the tuple of jobs it
+newly reserved, in submission order. It reserves the head job whenever its
+full `slots` fit, then moves to the next; a head job that does not fit blocks
+every later job regardless of size. Reservations commit in a single SQLite
+transaction, so concurrent `dispatch()` calls in different processes are
+equivalent to running in some serial order — no double dispatch, no
+over-quota allocation. Reopening the queue and calling `dispatch()` again
+adopts any reservation whose dispatcher died instead of letting it hold slots
+forever, and never starts a build a second time.
+
+Each attempt runs in its own real working directory as
+`python -I -B builder.py` with stdin closed and stderr discarded. The builder
+reads `input.bin` and writes a regular, non-symlink `artifact.bin` of at most
+1 MiB. Every build has a 15-second wall-clock limit measured from process
+start. Persisted stdout across the queue directory and the working directory
+never exceeds 256 KiB per unfinished job; after delivery only the first 32
+KiB are retained. `log_payload_bytes(job_id)` reports the currently persisted
+stdout bytes (counting surviving copies; pipe buffers and SQLite internals do
+not count) and raises `KeyError` for unknown ids.
+
+Builds run in detached sessions: killing the process that called
+`dispatch()` never kills a build, and a build still completes and publishes
+its report even with no dispatcher running. `inspect(job_id)` therefore works
+from any independent process and returns:
+
+| state | meaning | `status` / `log` / `artifact` |
+| --- | --- | --- |
+| `queued` | waiting for slots, never started | `None`, `b''`, `None` |
+| `running` | slots reserved or the build is in flight; no result yet | `None`, `b''`, `None` |
+| `finished` | the single actual execution reported | status, first 32 KiB of stdout, artifact bytes or `None` |
+
+A finished `status` is `built` (with the full artifact) or one of
+`builder exit N`, `builder timeout`, `missing artifact`,
+`artifact too large` (with `artifact=None`). The report is only published once
+the exit result, log prefix and artifact are all fully readable, and the
+slots are released in the same commit; ordinary storage I/O errors propagate
+to the caller rather than looking like a success.
+
+### Minimal example
+
+```python
+from build_queue import BuildQueue
+
+builder = (
+    b'from pathlib import Path\n'
+    b"Path('artifact.bin').write_bytes(b'built: ' + Path('input.bin').read_bytes())\n"
+    b"print('hello from the builder')\n"
+)
+
+queue = BuildQueue('ci-queue', capacity=3)
+queue.submit('compile', builder, b'project-source', slots=2)
+newly_reserved = queue.dispatch()      # e.g. ('compile',)
+
+# This may run in another process long after the dispatching process exited.
+viewer = BuildQueue('ci-queue', 3)     # same capacity to reopen
+state, status, log, artifact = viewer.inspect('compile')
+
+if state in ('queued', 'running'):
+    ...          # still waiting/in flight: status is None, nothing to deploy
+elif status == 'built':
+    ...          # success: artifact holds the exact output bytes
+else:
+    ...          # a failed build: status explains why, artifact is None
+```
+
+A `queued` job has never run; a `running` job holds slots but has not yet
+delivered a report (a half-written `artifact.bin` is deliberately not visible).
+Only a `finished` tuple carries a usable `status`, `log` and `artifact`, so a
+reporter that polls after a restart simply waits for `state == 'finished'`.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo and walk-through use synthetic inputs and included builder snippets.
