@@ -119,6 +119,144 @@ delivered a report (a half-written `artifact.bin` is deliberately not visible).
 Only a `finished` tuple carries a usable `status`, `log` and `artifact`, so a
 reporter that polls after a restart simply waits for `state == 'finished'`.
 
+## Target-pruned build graph with intermediate quota
+
+`build_graph.py` adds a scheduler on top of the same trusted-builder
+convention.  A graph is a dict of at most 10 stage names (1–32 ASCII letters,
+digits or hyphens, case-sensitive) to `Stage(builder, source, deps, blocks,
+replayable)`:
+
+* `builder`/`source` are bytes of at most 1 MiB each;
+* `deps` is the ordered, duplicate-free tuple of direct dependency stage names
+  (order is meaningful and is written to `deps.json`);
+* the finished artifact is exactly `blocks * 4096` bytes with `blocks` in
+  1..256;
+* `replayable` allows one more actual execution of the stage inside this run,
+  and the replay is accepted downstream only when its SHA-256 equals the
+  stage's first successful artifact.
+
+```python
+from build_graph import Stage, build
+
+stages = {
+    'prepare': Stage(PREPARE_BUILDER, b'hello', (), blocks=2, replayable=False),
+    'pack': Stage(PACK_BUILDER, b'pack-source', ('prepare',),
+                  blocks=1, replayable=False),
+}
+result = build(stages, ('pack',), scratch_blocks=4, max_starts=4)
+```
+
+`build(stages, targets, *, scratch_blocks, max_starts, queue=None,
+candidates=None)` validates the whole graph first — unknown stages, cycles and
+malformed declarations raise `ValueError` before any script starts — and then
+touches only the targets and their transitive dependencies.  `scratch_blocks`
+(1..2560) bounds the blocks of artifacts retained at any moment, including the
+full reservation of a stage whose start is in flight and including the final
+targets; `max_starts` (1..20) bounds actual script launches (booleans are
+rejected for both integer parameters).  The scheduler searches the exact
+scheduling state (retained artifacts, stages already started, starts used) for
+any plan satisfying both quotas, dropping non-target artifacts when needed and
+re-running replayable stages when a plan needs it; it never needs to minimize
+peak or starts.
+
+Every actual start gets a fresh temporary working directory containing
+`builder.py`, `input.bin`, and `deps/<dependency-stage>.bin` for each direct
+dependency plus `deps.json` (a UTF-8 JSON array of dependency names in order),
+and runs `python -I -B builder.py` with stdin closed, stdout/stderr discarded
+and a 5 second timeout.  Success requires a regular, non-symlink
+`artifact.bin` of exactly the declared length.  Reusing a retained artifact
+always hands downstream scripts the same complete dependency bytes.
+
+The returned `BuildResult` has:
+
+* `status`: `'built'` (with `outputs` the `(stage_name, artifact_bytes)` tuples
+  in `targets` order), `'budget'` when no quota-feasible plan exists (then
+  `outputs=()`, `events=()`, `peak_blocks=0` and zero scripts ran), or a
+  failure string — `builder timeout`, `builder exit N`, `missing artifact`,
+  `artifact too large`, `size mismatch` (declared length wrong), or
+  `replay mismatch` (a replay changed bytes).  On failure `outputs` is empty
+  and `events`/`peak_blocks` cover the actions actually performed, including
+  the failed start's reservation; ordinary storage I/O errors propagate.
+* `events`: the chronological tuple of `(action, stage_name)` with actions
+  `start` (quota reserved and script launched), `load` (a queue candidate
+  occupied quota), or `drop` (a retained non-target artifact released).  From
+  `events` plus the stage declarations a caller can recompute the quota peak,
+  dependency readiness at every start and the actual start count.
+* `peak_blocks`: the highest occupied block count reached, including
+  in-flight reservations.
+
+### Reusing finished queue builds
+
+`queue` may be an existing `BuildQueue`.  `candidates` is an optional dict of at
+most 10 entries mapping **dependency-free** stage names to legal queue job ids;
+a non-empty mapping requires a queue.  A candidate is adopted (`load` event,
+never a `start`) only when the queue record is `finished` with status `built`,
+has a complete artifact of the declared length, and its committed `builder`
+and `source` are byte-identical to the stage's.  Queue `slots`, the job name,
+artifact bytes or even the artifact digest never substitute for that exact
+recipe equality; unknown, queued, running, failed or recipe-mismatched records
+are misses.  The graph only reads queue records (via the added
+`BuildQueue.read_recipe(job_id)` path) and never dispatches jobs; a matched
+artifact may be loaded, dropped and loaded again, with every load and
+retention billing the stage's blocks.  Adopting or rejecting a candidate leaves
+the queue's report untouched.
+
+### Minimal runnable example
+
+`graph_example.py` is a complete, runnable version of the snippet below
+(`python3 -B graph_example.py`); it builds a two-stage graph, shows a `budget`
+refusal with zero starts, and a `builder exit 2` failure:
+
+```python
+from build_graph import Stage, build
+
+prepare_builder = (
+    b'from pathlib import Path\n'
+    b"seed = Path('input.bin').read_bytes()\n"
+    b"payload = b'prepare:' + seed\n"
+    b"Path('artifact.bin').write_bytes(payload + b'p' * (2 * 4096 - len(payload)))\n"
+)
+pack_builder = (
+    b'import json\n'
+    b'from pathlib import Path\n'
+    b"deps = json.loads(Path('deps.json').read_text(encoding='utf-8'))\n"
+    b"upstream = Path('deps', deps[0] + '.bin').read_bytes()\n"
+    b"payload = b'pack:' + upstream[:24]\n"
+    b"Path('artifact.bin').write_bytes(payload + b'k' * (4096 - len(payload)))\n"
+)
+
+stages = {
+    'prepare': Stage(prepare_builder, b'hello', (), blocks=2, replayable=False),
+    'pack': Stage(pack_builder, b'pack-source', ('prepare',), blocks=1,
+                  replayable=False),
+}
+
+result = build(stages, ('pack',), scratch_blocks=4, max_starts=4)
+if result.status == 'built':
+    print(result.outputs[0][1], result.peak_blocks, result.events)
+elif result.status == 'budget':
+    # No plan fits both quotas: nothing was started.  Raise the allowances,
+    # restructure the graph, or supply a matching queue candidate.
+    print('no feasible plan; events=', result.events)
+else:
+    # result.status is e.g. 'builder exit 2' / 'size mismatch' /
+    # 'replay mismatch'; result.events shows exactly what ran first.
+    print('build failed:', result.status, result.events)
+```
+
+The acceptance suite `test_build_graph.py` reproduces the dual-station
+verification graph (a replayable 4-block `common`, two 3→5→1 block branches
+and a 1-block `package` that consumes both): `scratch_blocks=11,
+max_starts=8` delivers the same `package` bytes with `common` started once at
+peak 11; `scratch_blocks=9, max_starts=9` reruns `common` twice at peak 9 and
+delivers identical bytes; `scratch_blocks=9, max_starts=8` returns zero-start
+`budget` (script-written run markers prove no execution); a matching queue
+candidate at 9/8 replaces both `common` runs with visible `load` events and no
+`common` start, while a source-changed candidate with identical artifact bytes
+and failed/queued/unknown records all fall back to zero-start `budget`;
+replay-byte changes return `replay mismatch` without starting `package`, and a
+correct-sized artifact followed by a non-zero exit returns `builder exit N`.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo and walk-through use synthetic inputs and included builder snippets.
@@ -127,6 +265,7 @@ Python 3.9+ and the standard library. The demo and walk-through use synthetic in
 python3 -B -m unittest discover -v
 python3 -B demo.py
 python3 -B example_walkthrough.py
+python3 -B graph_example.py
 ```
 
 Expected demonstration output

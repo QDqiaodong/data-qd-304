@@ -273,6 +273,25 @@ class BuildQueue:
             return 'running', None, b'', None
         return 'finished', status, bytes(log), (None if artifact is None else bytes(artifact))
 
+    def read_recipe(self, job_id):
+        """Read the committed recipe and delivered report for graph reuse.
+
+        Unlike :meth:`inspect`, this also returns the committed ``builder`` and
+        ``source`` bytes so a target-pruned build graph can verify exact recipe
+        equality before adopting a finished artifact.  Returns
+        ``(state, status, builder, source, artifact)`` with byte copies;
+        unknown ids raise ``KeyError``.  The read never dispatches anything.
+        """
+        with self._connect() as db:
+            row = db.execute(
+                'SELECT state, status, builder, source, artifact '
+                'FROM job WHERE job_id=?', (job_id,)).fetchone()
+        if row is None:
+            raise KeyError(job_id)
+        state, status, builder, source, artifact = row
+        return (state, status, bytes(builder), bytes(source),
+                None if artifact is None else bytes(artifact))
+
     def log_payload_bytes(self, job_id):
         """Persisted stdout bytes for the job, counting every surviving copy.
 
