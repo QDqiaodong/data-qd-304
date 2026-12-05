@@ -119,6 +119,128 @@ delivered a report (a half-written `artifact.bin` is deliberately not visible).
 Only a `finished` tuple carries a usable `status`, `log` and `artifact`, so a
 reporter that polls after a restart simply waits for `state == 'finished'`.
 
+## Independent diagnostic library for delivered artifacts
+
+`diagnostic_store.py` exports `DiagnosticStore(path, capacity_blocks)` and
+`DiagnosticError` (with `.code`). The library owns one directory (created or
+reopened) with a fixed capacity of 1–1024 blocks of 4096 bytes; reopening the
+same directory with another capacity raises `ValueError`, and booleans are
+rejected for every integer parameter. One process writes; other processes may
+open the same directory and query while ingest or retirement is in progress
+(SQLite WAL metadata plus per-position body files under `body/`).
+
+`ingest(queue, job_id)` reads the finished successful report through the
+queue's existing `inspect(job_id)` contract — the store never dispatches a
+build and keeps no reference to the queue afterwards, so deleting the queue's
+working directory and database leaves the library fully servable. The artifact
+must be 1–256 whole 4096-byte blocks; source unknown/not finished/failed/without
+an artifact raises `DiagnosticError(code='unavailable')`, a wrong size raises
+`code='size'`. A known active id with identical bytes is a free no-op; the same
+id with different bytes, or any ingest of a retired id, is `code='conflict'`.
+At most 128 successful ids are remembered; the 129th new id, or insufficient
+billed capacity, is `code='capacity'`.
+
+`retain(job_id, consumer, offsets)` reserves 1–2 distinct ordered block positions
+for a 1–32 char ASCII `A-Za-z0-9-` consumer. Identical repeated reservations
+are idempotent; changed positions or order are `conflict`. Each artifact allows
+at most 16 concurrent consumers and at most two distinct held positions in
+total (a position shared by several consumers bills once); breaking either
+limit is `capacity` and leaves existing reservations untouched. `sample`
+returns `((offset, bytes), ...)` in the requested order, `release` removes one
+consumer's reservation (repeat/unknown calls are no-ops), and `retire` switches
+the artifact to retired atomically: `full` then raises `KeyError`, while every
+still-reserved block remains readable with identical bytes and order.
+Retirement prepares persistent per-block copies, runs the optional
+`before_commit()` callback exactly once while the old full artifact is still
+served (an independent opener can read the old state and call `usage()`), and
+only then commits the state switch. If the callback raises `OSError` or the
+process exits inside it, reopening shows the complete pre-retirement state;
+leftover staging is reconciled on the next write and a normal retry completes
+the retirement.
+
+`usage()` counts every persisted body copy in the library directory — full
+artifacts, retired sample blocks, retire staging and pending temp bodies — but
+not the SQLite metadata/WAL or free pages. After settled writes an active
+artifact bills its full length (its samples add no separate space); a retired
+artifact bills exactly one block per distinct position still held. Admission
+uses those effective bytes, so a retired id never reserves its former full
+length. Normal body bytes stay within `capacity_blocks * 4096`; the only extra
+is at most two blocks of retirement staging (including crash residue), which
+can never be used for a new ingest, and the hard ceiling is
+`(capacity_blocks + 2) * 4096`. Freed blocks are unlinked before `release`/
+`retire` returns, so an independent `usage()` and the next `ingest` observe
+the space immediately.
+
+### Minimal example: queue artifact → samples → post-retire reads
+
+```python
+from build_queue import BuildQueue
+from diagnostic_store import DiagnosticStore
+
+# Existing local queues with finished successful reports (the queue section
+# above shows how to submit, dispatch and wait for them).  Queue one made
+# 'compile' (256 blocks); queue two made 'symbols' (255) and 'map' (1).
+queue = BuildQueue('ci-queue-one', capacity=4)
+queue_two = BuildQueue('ci-queue-two', capacity=4)
+compile_report = queue.inspect('compile')
+assert compile_report[0] == 'finished' and compile_report[1] == 'built'
+
+# The diagnostic library is independent of the queues from this point on.
+store = DiagnosticStore('diagnostic-lib', capacity_blocks=256)
+store.ingest(queue, 'compile')                 # None; copies the real bytes
+assert store.usage() == 256 * 4096
+
+store.retain('compile', 'alpha', (2, 250))     # two ordered samples
+store.retain('compile', 'beta', (250,))        # shares position 250
+
+alpha_samples = store.sample('compile', 'alpha')
+# ((2, block_2_bytes), (250, block_250_bytes)), order preserved
+beta_samples = store.sample('compile', 'beta')
+
+# Operator retires the whole artifact; reserved blocks survive.
+store.retire('compile')
+try:
+    store.full('compile')                      # KeyError: whole gone
+except KeyError:
+    pass
+assert store.sample('compile', 'alpha') == alpha_samples
+assert store.sample('compile', 'beta') == beta_samples
+assert store.usage() == 2 * 4096               # positions 2 and 250 only
+
+store.release('compile', 'alpha')              # frees position 2
+assert store.usage() == 4096                   # beta still holds 250
+store.release('compile', 'beta')               # frees the last block
+assert store.usage() == 0
+
+# When can the next artifact be received?  Admission bills the effective
+# occupancy: active artifacts at full length, retired ones only at still-held
+# distinct blocks (sample reservations inside an active artifact cost nothing
+# extra).  The next ingest succeeds exactly when
+#     effective_usage_blocks + artifact_blocks <= capacity_blocks
+# Retirement staging (up to +2 blocks) is transient headroom and is never
+# counted as free capacity.  With the library empty again, the 255-block
+# 'symbols' and then the 1-block 'map' fill the 256-block library exactly.
+store.ingest(queue_two, 'symbols')             # 0 + 255 <= 256
+assert store.usage() == 255 * 4096
+store.ingest(queue_two, 'map')                 # 255 + 1 == 256
+assert store.usage() == 256 * 4096
+```
+
+The acceptance suite `test_diagnostic_store.py` reproduces the full local
+checklist — three real trusted builds in two independent queues (`compile`
+256 blocks, `symbols` 255, `map` 1), the conflict/capacity rejections, deleting
+the first queue, a retire process killed with `os._exit` inside
+`before_commit`, reopen/retry/retire accounting and the release/receive
+sequence, plus the `OSError` callback case. It totals 31 tests: the two
+checklist tests (one driving the crash subprocess), one isolated subprocess
+crash-recovery test, and 28 focused branch tests covering validation, source
+rejection codes, the 128-id limit, the 16-consumer/two-position caps and
+exact usage accounting:
+
+```sh
+python3 -B -m unittest test_diagnostic_store -v
+```
+
 ## Target-pruned build graph with intermediate quota
 
 `build_graph.py` adds a scheduler on top of the same trusted-builder
