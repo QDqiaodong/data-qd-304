@@ -119,6 +119,74 @@ delivered a report (a half-written `artifact.bin` is deliberately not visible).
 Only a `finished` tuple carries a usable `status`, `log` and `artifact`, so a
 reporter that polls after a restart simply waits for `state == 'finished'`.
 
+### Live output tracing and test-gated artifact admission
+
+`submit_live(job_id, builder, source, *, slots)` commits a job with the same
+id, recipe, quota, queue-size, timeout, exit-result and `artifact.bin`
+conventions as `submit`, plus two extra capabilities. The submission mode is
+part of a job's identity: a live commit and a classic commit under the same id
+cannot impersonate one another's retries, and changing the mode on an existing
+id raises `ValueError` exactly like changing any other parameter. Existing
+queue databases reopen unchanged; `submit`, `inspect`, `read_recipe` and the
+log accounting keep working for both modes, and a finished live job still
+delivers the developer report with the first real 32 KiB of stdout.
+
+`tail(job_id, offset, *, limit=8192)` lets an independent process follow a
+live job while it runs. All positions are absolute byte offsets from the first
+byte of that execution's actual stdout; `offset` is a non-negative integer and
+`limit` an integer from 1 to 8192 (booleans are rejected). It returns
+`(first, data, observed_end, closed)`:
+
+* `observed_end` is the length of one continuously observed output span;
+  `first` is `max(offset, earliest-still-readable-position)`, so
+  `first - offset` is the exact number of bytes the ring had to skip and the
+  reader resumes at `first + len(data)`;
+* `data` is genuine, contiguous bytes of that single observation — a call that
+  races a ring rotation retries against a newer observation and reports the
+  accurate skip, it never splices bytes from two eras;
+* `closed` is true once the final report is delivered, and the remaining tail
+  stays readable afterwards;
+* before the first byte, `tail(id, 0)` returns `(0, b"", 0, False)`. An offset
+  past the observed upper bound, a bad argument, or a `tail` on a classic job
+  raises `ValueError`; an unknown id raises `KeyError`.
+
+A flushed-then-paused segment is visible from another process. The trace keeps
+the most recent `min(observed_end, 65536)` bytes continuously readable (a ring
+of fixed 1 KiB segments sized so even a one-byte-newest-segment observation
+covers the full window), never offers one new reader more than 96 KiB, and a
+paused reader cannot block collection or force retention of history it never
+read. Across all stages a live job persists at most 144 KiB of raw stdout in
+total (32 KiB exact prefix, the trace ring, staging and any unlinked segment
+still held open by an in-flight reader); `log_payload_bytes(job_id)` reports
+the live count. Builders may emit up to 4 MiB of stdout.
+
+Builders may write `@CI-RESULT <group> PASS\n` or
+`@CI-RESULT <group> FAIL\n` at the start of a line (single ASCII spaces,
+newline-terminated, `group` following the job-id character and length rules).
+Markers are parsed from the whole stream incrementally, so a marker split
+across read boundaries is recognized and ordinary text is never mistaken for
+one. A line with the full `@CI-RESULT ` prefix that is malformed — including a
+marker never terminated by a newline — is invalid evidence, as are more than
+16 distinct groups, more than 128 marker-prefixed records, and contradictory
+results for one group; repeated identical results are valid. The parsed
+verdict is stored as compact structured evidence (at most 16 KiB) that cannot
+reconstruct the raw log, so it does not count against the raw-byte budget.
+
+`qualified_artifact(job_id, required_groups)` returns the finished live job's
+exact artifact bytes only when the build succeeded and every one of the 1–16
+distinct required groups (a tuple) has a passing result for that execution.
+Bad arguments raise `ValueError` and an unknown id raises `KeyError`; other
+refusals raise `QualificationError(code)` in this order: `unchecked` (a classic
+job), `not-ready` (still queued or running — the gate never passes before the
+final report), `execution` (the build did not deliver a success), `evidence`
+(the full evidence was not received, its trusted completion marker is missing,
+or it is invalid), `missing` (a required group has no result) and `failed` (a
+required group failed). A `FAIL` for a group not required does not block the
+call, and the same finished job can answer many different policies without
+rerunning or altering the developer report. Evidence appearing after the live
+window has scrolled — even after the report prefix — still participates, and
+runner succession never borrows another execution's evidence.
+
 ## Independent diagnostic library for delivered artifacts
 
 `diagnostic_store.py` exports `DiagnosticStore(path, capacity_blocks)` and
@@ -385,6 +453,7 @@ Python 3.9+ and the standard library. The demo and walk-through use synthetic in
 
 ```sh
 python3 -B -m unittest discover -v
+python3 -B -m unittest test_build_queue_live -v   # live trace + runner succession
 python3 -B demo.py
 python3 -B example_walkthrough.py
 python3 -B graph_example.py
